@@ -1,0 +1,106 @@
+{{>partial_header}}
+package {{packageName}}
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"strconv"
+)
+
+// ImplResponse is the result of an operation: the status code, optional extra
+// response headers (for example Link or Total-Count) and an optional body.
+//
+// A nil Body writes no body. A []byte, string or io.Reader body is written as
+// is; set Content-Type through Headers. Any other body is encoded as JSON.
+type ImplResponse struct {
+	Code    int
+	Headers http.Header
+	Body    any
+}
+
+// Response creates an ImplResponse with a status code and body.
+func Response(code int, body any) ImplResponse {
+	return ImplResponse{Code: code, Body: body}
+}
+
+// ResponseWithHeaders creates an ImplResponse with a status code, headers and body.
+func ResponseWithHeaders(code int, headers http.Header, body any) ImplResponse {
+	return ImplResponse{Code: code, Headers: headers, Body: body}
+}
+
+// writeResult writes the outcome of an operation to the client.
+func writeResult(w http.ResponseWriter, r *http.Request, operation string, result ImplResponse, err error) {
+	if err != nil {
+		writeError(w, r, operation, err)
+		return
+	}
+
+	for key, values := range result.Headers {
+		for _, value := range values {
+			w.Header().Add(key, value)
+		}
+	}
+
+	code := result.Code
+	if code == 0 {
+		code = http.StatusOK
+	}
+
+	var body []byte
+	switch b := result.Body.(type) {
+	case nil:
+		w.WriteHeader(code)
+		return
+	case []byte:
+		body = b
+	case string:
+		body = []byte(b)
+	case io.Reader:
+		if w.Header().Get("Content-Type") == "" {
+			w.Header().Set("Content-Type", "application/octet-stream")
+		}
+		w.WriteHeader(code)
+		if _, err := io.Copy(w, b); err != nil {
+			slog.WarnContext(r.Context(), "writing response failed", "operation", operation, "error", err)
+		}
+		return
+	default:
+		var buf bytes.Buffer
+		if err := json.NewEncoder(&buf).Encode(b); err != nil {
+			writeError(w, r, operation, err)
+			return
+		}
+		if w.Header().Get("Content-Type") == "" {
+			w.Header().Set("Content-Type", "application/json")
+		}
+		body = buf.Bytes()
+	}
+
+	if w.Header().Get("Content-Type") == "" {
+		w.Header().Set("Content-Type", http.DetectContentType(body))
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(code)
+	if _, err := w.Write(body); err != nil {
+		slog.WarnContext(r.Context(), "writing response failed", "operation", operation, "error", err)
+	}
+}
+
+// writeError maps an error returned by an operation to a problem response.
+// Details of unexpected errors are logged, not sent to the client.
+func writeError(w http.ResponseWriter, r *http.Request, operation string, err error) {
+	var problem *Problem
+	switch {
+	case errors.As(err, &problem):
+		writeProblem(w, problem)
+	case errors.Is(err, ErrNotImplemented):
+		writeProblem(w, notImplementedProblem(operation))
+	default:
+		slog.ErrorContext(r.Context(), "operation failed", "operation", operation, "error", err)
+		writeProblem(w, NewProblem(http.StatusInternalServerError, "An unexpected error occurred."))
+	}
+}

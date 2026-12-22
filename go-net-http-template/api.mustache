@@ -1,0 +1,41 @@
+{{>partial_header}}
+package {{packageName}}
+
+import "net/http"
+
+// ApiHandleFunctions holds one implementation per API group (OpenAPI tag).
+// Leave a field nil to answer all operations of that group with
+// 501 application/problem+json.
+type ApiHandleFunctions struct {
+{{#apiInfo}}
+{{#apis}}
+{{^-first}}
+
+{{/-first}}
+{{#operations}}
+	// {{classname}} implements the operations tagged "{{baseName}}".
+	{{classname}} {{classname}}
+{{/operations}}
+{{/apis}}
+{{/apiInfo}}
+}
+
+// Route describes one operation from the OpenAPI specification.
+type Route struct {
+	Name        string
+	Method      string
+	Pattern     string
+	HandlerFunc http.HandlerFunc
+}
+
+func getRoutes(handleFunctions ApiHandleFunctions) []Route {
+	var routes []Route
+{{#apiInfo}}
+{{#apis}}
+{{#operations}}
+	routes = append(routes, {{classname}}Routes(handleFunctions.{{classname}})...)
+{{/operations}}
+{{/apis}}
+{{/apiInfo}}
+	return routes
+}

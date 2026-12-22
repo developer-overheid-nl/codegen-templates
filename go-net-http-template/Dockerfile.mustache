@@ -1,0 +1,14 @@
+FROM golang:1.27.5 AS build
+WORKDIR /src
+COPY go.mod ./
+COPY main.go ./
+COPY api ./api
+COPY {{sourceFolder}} ./{{sourceFolder}}
+ENV CGO_ENABLED=0
+RUN go build -trimpath -o /out/server .
+
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /out/server /server
+ENV PORT={{serverPort}}
+EXPOSE {{serverPort}}/tcp
+ENTRYPOINT ["/server"]

@@ -1,0 +1,206 @@
+{{>partial_header}}
+package {{packageName}}
+
+import (
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+)
+
+// APIVersion is info.version from the OpenAPI specification. It is sent in
+// the API-Version header of every response.
+const APIVersion = "{{appVersion}}"
+
+// BasePath is the path of the first server URL in the OpenAPI specification.
+const BasePath = "{{{basePathWithoutHost}}}"
+
+const (
+	corsAllowMethods  = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"
+	corsAllowHeaders  = "Origin, Content-Length, Content-Type, Authorization, API-Version, X-Api-Key"
+	corsExposeHeaders = "API-Version, Link, Total-Count, Total-Pages, Per-Page, Current-Page"
+)
+
+// RouterOption configures NewRouter.
+type RouterOption func(*routerConfig)
+
+type routerConfig struct {
+	openAPIFiles fs.FS
+}
+
+// WithOpenAPIFiles serves openapi.json and openapi.yaml from files on
+// /openapi.json and /openapi.yaml, and on the same paths below BasePath.
+func WithOpenAPIFiles(files fs.FS) RouterOption {
+	return func(c *routerConfig) {
+		c.openAPIFiles = files
+	}
+}
+
+// NewRouter returns an http.Handler for all operations in the OpenAPI
+// specification, based on http.ServeMux. It adds the API-Version header and
+// CORS headers to every response, answers OPTIONS requests with 204,
+// writes 404, 405 and 501 as application/problem+json and logs every request.
+func NewRouter(handleFunctions ApiHandleFunctions, opts ...RouterOption) http.Handler {
+	var cfg routerConfig
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+
+	mux := http.NewServeMux()
+	registered := map[string]string{}
+	skipped := map[string]bool{}
+	register := func(name, method, path string, handler http.Handler) {
+		pattern := strings.ToUpper(method) + " " + serveMuxPath(path)
+		if previous, ok := registered[pattern]; ok {
+			if previous != name && !skipped[name+" "+pattern] {
+				skipped[name+" "+pattern] = true
+				slog.Warn("skipping route: path is already registered", "operation", name, "pattern", pattern, "registered_by", previous)
+			}
+			return
+		}
+		defer func() {
+			// http.ServeMux panics on invalid or conflicting patterns.
+			if v := recover(); v != nil {
+				slog.Warn("skipping route: pattern not supported by http.ServeMux", "operation", name, "pattern", pattern, "reason", fmt.Sprint(v))
+			}
+		}()
+		mux.Handle(pattern, handler)
+		registered[pattern] = name
+	}
+
+	// The OpenAPI documents come first: they take precedence over an
+	// operation with the same path in the specification.
+	specPaths := []string{""}
+	if BasePath != "" && BasePath != "/" {
+		specPaths = append(specPaths, strings.TrimSuffix(BasePath, "/"))
+	}
+	jsonSpec := openAPIDocument(cfg.openAPIFiles, "openapi.json", "application/json")
+	yamlSpec := openAPIDocument(cfg.openAPIFiles, "openapi.yaml", "application/yaml")
+	for _, prefix := range specPaths {
+		register("openapi.json", http.MethodGet, prefix+"/openapi.json", jsonSpec)
+		register("openapi.yaml", http.MethodGet, prefix+"/openapi.yaml", yamlSpec)
+	}
+
+	// Implemented routes first: an operation with multiple tags appears in
+	// multiple API groups and the implemented group must win.
+	routes := getRoutes(handleFunctions)
+	for _, route := range routes {
+		if route.HandlerFunc != nil {
+			register(route.Name, route.Method, route.Pattern, route.HandlerFunc)
+		}
+	}
+	for _, route := range routes {
+		if route.HandlerFunc == nil {
+			register(route.Name, route.Method, route.Pattern, notImplementedHandler(route.Name))
+		}
+	}
+
+	return Logger(defaultHeaders(problemFallback(mux)))
+}
+
+// serveMuxPath converts an OpenAPI path to an http.ServeMux path: wildcard
+// names become valid Go identifiers and a trailing slash matches exactly.
+func serveMuxPath(path string) string {
+	if path == "" {
+		path = "/"
+	}
+	var b strings.Builder
+	for {
+		start := strings.IndexByte(path, '{')
+		if start < 0 {
+			b.WriteString(path)
+			break
+		}
+		end := strings.IndexByte(path[start:], '}')
+		if end < 0 {
+			b.WriteString(path)
+			break
+		}
+		end += start
+		b.WriteString(path[:start])
+		b.WriteString("{" + pathWildcardName(path[start+1:end]) + "}")
+		path = path[end+1:]
+	}
+	result := b.String()
+	if strings.HasSuffix(result, "/") {
+		result += "{$}"
+	}
+	return result
+}
+
+// defaultHeaders adds the API-Version and CORS headers and answers
+// OPTIONS (CORS preflight) requests.
+func defaultHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h["API-Version"] = []string{APIVersion} // exact spelling from the ADR
+		h.Set("Access-Control-Allow-Origin", "*")
+		h.Set("Access-Control-Allow-Methods", corsAllowMethods)
+		h.Set("Access-Control-Allow-Headers", corsAllowHeaders)
+		h.Set("Access-Control-Expose-Headers", corsExposeHeaders)
+		if r.Method == http.MethodOptions {
+			h.Set("Access-Control-Max-Age", "86400")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// problemFallback replaces the plain-text 404 and 405 responses of
+// http.ServeMux with application/problem+json.
+func problemFallback(mux *http.ServeMux) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler, pattern := mux.Handler(r)
+		if pattern != "" {
+			mux.ServeHTTP(w, r)
+			return
+		}
+
+		rec := &headerRecorder{header: http.Header{}}
+		handler.ServeHTTP(rec, r)
+		if rec.status == http.StatusMethodNotAllowed {
+			w.Header().Set("Allow", rec.header.Get("Allow"))
+			writeProblem(w, NewProblem(http.StatusMethodNotAllowed, fmt.Sprintf("Method %s is not allowed for this resource.", r.Method)))
+			return
+		}
+		writeProblem(w, NewProblem(http.StatusNotFound, "The requested resource does not exist."))
+	})
+}
+
+// headerRecorder captures the status and headers of the ServeMux fallback
+// handler without writing its plain-text body.
+type headerRecorder struct {
+	header http.Header
+	status int
+}
+
+func (h *headerRecorder) Header() http.Header         { return h.header }
+func (h *headerRecorder) Write(b []byte) (int, error) { return len(b), nil }
+func (h *headerRecorder) WriteHeader(status int)      { h.status = status }
+
+// openAPIDocument serves one OpenAPI document, or 404 when it is absent.
+func openAPIDocument(files fs.FS, name, contentType string) http.Handler {
+	var body []byte
+	if files != nil {
+		if data, err := fs.ReadFile(files, name); err == nil {
+			body = data
+		}
+	}
+	if body == nil {
+		slog.Warn("OpenAPI document not found; it will answer 404", "file", name)
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			writeProblem(w, NewProblem(http.StatusNotFound, "The OpenAPI document "+name+" is not available."))
+		})
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(body)
+		}
+	})
+}

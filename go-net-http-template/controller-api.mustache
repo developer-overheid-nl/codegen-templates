@@ -1,0 +1,97 @@
+{{>partial_header}}
+package {{packageName}}
+
+import (
+	"context"
+	"net/http"
+	"os"
+	"time"
+)
+
+// Parameter types may refer to these packages; keep the imports in use.
+var (
+	_ = time.Time{}
+	_ = (*os.File)(nil)
+)
+{{#operations}}
+
+// {{classname}} contains the operations tagged "{{baseName}}". Implement it
+// and pass the implementation to NewRouter through ApiHandleFunctions.
+//
+// Parameters are parsed and validated before a method is called. Optional
+// parameters without a default value are pointers and nil when absent.
+// Return ErrNotImplemented for 501, a *Problem for any other error response
+// or another error for 500 application/problem+json.
+type {{classname}} interface {
+{{#operation}}
+	// {{operationId}} handles {{httpMethod}} {{{basePathWithoutHost}}}{{{path}}}{{#summary}}
+	// {{{.}}}{{/summary}}
+{{#isDeprecated}}
+	//
+	// Deprecated: the OpenAPI specification marks this operation as deprecated.
+{{/isDeprecated}}
+	{{operationId}}(ctx context.Context{{#allParams}}, {{paramName}} {{>param_type}}{{/allParams}}) (ImplResponse, error)
+{{/operation}}
+}
+
+// {{classname}}Routes returns the routes of {{classname}}. With a nil api
+// the routes have no HandlerFunc and NewRouter answers them with 501.
+func {{classname}}Routes(api {{classname}}) []Route {
+	return []Route{
+{{#operation}}
+		{
+			Name:        "{{operationId}}",
+			Method:      http.Method{{httpMethod}},
+			Pattern:     "{{{basePathWithoutHost}}}{{{path}}}",
+			HandlerFunc: handle{{classname}}{{operationId}}(api),
+		},
+{{/operation}}
+	}
+}
+{{#operation}}
+
+func handle{{classname}}{{operationId}}(api {{classname}}) http.HandlerFunc {
+	if api == nil {
+		return nil
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		p := newParamParser(r)
+{{#allParams}}
+{{^isBodyParam}}
+{{#isArray}}
+		{{paramName}}Param := arrayParam[{{{items.dataType}}}](p, "{{>param_in}}", "{{baseName}}", {{required}}{{#items}}{{>param_rules}}{{/items}})
+{{/isArray}}
+{{^isArray}}
+{{#required}}
+		{{paramName}}Param := requiredParam[{{{dataType}}}](p, "{{>param_in}}", "{{baseName}}"{{>param_rules}})
+{{/required}}
+{{^required}}
+{{#defaultValue}}
+		{{paramName}}Param := defaultParam[{{{dataType}}}](p, "{{>param_in}}", "{{baseName}}", `{{{defaultValue}}}`{{>param_rules}})
+{{/defaultValue}}
+{{^defaultValue}}
+		{{paramName}}Param := optionalParam[{{{dataType}}}](p, "{{>param_in}}", "{{baseName}}"{{>param_rules}})
+{{/defaultValue}}
+{{/required}}
+{{/isArray}}
+{{/isBodyParam}}
+{{#isBodyParam}}
+{{#required}}
+		{{paramName}}Param := requiredBody[{{{dataType}}}](p{{#isModel}}, Assert{{{dataType}}}Required, Assert{{{dataType}}}Constraints{{/isModel}}{{#isArray}}{{#items.isModel}}, eachItem(Assert{{{items.dataType}}}Required), eachItem(Assert{{{items.dataType}}}Constraints){{/items.isModel}}{{/isArray}})
+{{/required}}
+{{^required}}
+		{{paramName}}Param := optionalBody[{{{dataType}}}](p{{#isModel}}, Assert{{{dataType}}}Required, Assert{{{dataType}}}Constraints{{/isModel}}{{#isArray}}{{#items.isModel}}, eachItem(Assert{{{items.dataType}}}Required), eachItem(Assert{{{items.dataType}}}Constraints){{/items.isModel}}{{/isArray}})
+{{/required}}
+{{/isBodyParam}}
+{{/allParams}}
+		if p.failed() {
+			p.writeProblem(w)
+			return
+		}
+
+		result, err := api.{{operationId}}(r.Context(){{#allParams}}, {{paramName}}Param{{/allParams}})
+		writeResult(w, r, "{{operationId}}", result, err)
+	}
+}
+{{/operation}}
+{{/operations}}
