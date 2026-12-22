@@ -1,0 +1,110 @@
+{{>partial_header}}
+package {{packageName}}
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+)
+
+// ErrNotImplemented marks an operation without implementation. The router
+// answers it with 501 application/problem+json.
+var ErrNotImplemented = errors.New("operation is not implemented")
+
+// ErrTypeAssertionError is returned when a value does not have the expected type.
+var ErrTypeAssertionError = errors.New("unable to assert type")
+
+// Problem is an RFC 9457 problem details object, sent as
+// application/problem+json. Return it (or wrap it) as the error of an
+// operation to send it to the client.
+type Problem struct {
+	Type     string         `json:"type,omitempty"`
+	Title    string         `json:"title"`
+	Status   int            `json:"status"`
+	Detail   string         `json:"detail"`
+	Instance string         `json:"instance,omitempty"`
+	Errors   []ProblemError `json:"errors,omitempty"`
+}
+
+// ProblemError describes a single invalid part of a request.
+type ProblemError struct {
+	// In is the part of the request: path, query, header, cookie, form or body.
+	In string `json:"in"`
+	// Location is the parameter name or, for the body, a JSON pointer.
+	Location string `json:"location"`
+	Code     string `json:"code"`
+	Detail   string `json:"detail"`
+}
+
+// NewProblem creates a problem with the standard title for the status code.
+func NewProblem(status int, detail string, errs ...ProblemError) *Problem {
+	return &Problem{
+		Title:  http.StatusText(status),
+		Status: status,
+		Detail: detail,
+		Errors: errs,
+	}
+}
+
+func (p *Problem) Error() string {
+	return strconv.Itoa(p.Status) + " " + p.Title + ": " + p.Detail
+}
+
+func notImplementedProblem(operation string) *Problem {
+	return NewProblem(http.StatusNotImplemented, fmt.Sprintf("Operation %s is not implemented.", operation))
+}
+
+func notImplementedHandler(operation string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		writeProblem(w, notImplementedProblem(operation))
+	}
+}
+
+// writeProblem writes a problem as application/problem+json.
+func writeProblem(w http.ResponseWriter, problem *Problem) {
+	if problem.Status < 400 || problem.Status > 599 {
+		problem = &Problem{Status: http.StatusInternalServerError, Detail: "An unexpected error occurred."}
+	}
+	if problem.Title == "" {
+		p := *problem
+		p.Title = http.StatusText(p.Status)
+		problem = &p
+	}
+	body, err := json.Marshal(problem)
+	if err != nil {
+		body = []byte(`{"title":"Internal Server Error","status":500,"detail":"An unexpected error occurred."}`)
+		problem = &Problem{Status: http.StatusInternalServerError}
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(problem.Status)
+	_, _ = w.Write(body)
+}
+
+// ParsingError indicates that a value in the request could not be parsed.
+type ParsingError struct {
+	Param string
+	Err   error
+}
+
+func (e *ParsingError) Unwrap() error {
+	return e.Err
+}
+
+func (e *ParsingError) Error() string {
+	if e.Param == "" {
+		return e.Err.Error()
+	}
+	return e.Param + ": " + e.Err.Error()
+}
+
+// RequiredError indicates that a required value is missing.
+type RequiredError struct {
+	Field string
+}
+
+func (e *RequiredError) Error() string {
+	return fmt.Sprintf("field '%s' is required", e.Field)
+}

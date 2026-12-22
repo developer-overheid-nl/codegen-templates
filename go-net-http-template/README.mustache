@@ -1,0 +1,85 @@
+# {{appName}}
+
+{{#appDescriptionWithNewLines}}
+{{{.}}}
+{{/appDescriptionWithNewLines}}
+
+## Overview
+
+- API version: {{appVersion}}
+{{^hideGenerationTimestamp}}
+- Build date: {{generatedDate}}
+{{/hideGenerationTimestamp}}
+- Generator version: {{generatorVersion}}
+
+This app was generated from an OpenAPI specification with the DON Go
+`net/http` template. It uses only the Go standard library: `go.mod` has no
+dependencies.
+
+## Running the server
+
+Requires Go 1.27.5 or later.
+
+```sh
+go run .
+```
+
+The API listens on port `{{serverPort}}` by default. Use `PORT` to override this:
+
+```sh
+PORT=8080 go run .
+```
+
+The generated app publishes:
+
+- `/openapi.json` from `api/openapi.json`
+- `/openapi.yaml` from `api/openapi.yaml`
+{{#basePathWithoutHost}}
+- `{{{basePathWithoutHost}}}/openapi.json` and `{{{basePathWithoutHost}}}/openapi.yaml`
+{{/basePathWithoutHost}}
+- all paths from the OpenAPI specification
+
+The OpenAPI files are embedded in the binary. OpenAPI Generator only writes
+`api/openapi.yaml`; copy the bundled JSON specification to `api/openapi.json`
+so `/openapi.json` serves the source contract.
+
+Every response has an `API-Version` header and CORS headers. `OPTIONS`
+requests get `204`. Errors are `application/problem+json` (RFC 9457):
+
+- `400` for invalid path, query, header or cookie parameters and invalid JSON
+  bodies, with all problems listed in `errors`;
+- `404` for unknown paths and `405` (with `Allow`) for unsupported methods;
+- `415` for request bodies that are not JSON and `413` for bodies over 10 MiB;
+- `501` for operations without an implementation;
+- `500` for other errors returned by an implementation (the error is logged,
+  not sent).
+
+Requests are logged as JSON with `log/slog`.
+
+## Implementing operations
+
+Each API group (OpenAPI tag) has an interface with one method per operation in
+`{{sourceFolder}}/api_*.go`. Parameters and the request body are parsed and
+validated before the method is called. Optional parameters without a default
+value are pointers. Implement the interface and pass it to `NewRouter` in
+`main.go`:
+
+```go
+handler := {{packageName}}.NewRouter({{packageName}}.ApiHandleFunctions{
+{{#apiInfo}}{{#apis}}{{#operations}}
+	{{classname}}: myImplementation,
+{{/operations}}{{/apis}}{{/apiInfo}}
+}, {{packageName}}.WithOpenAPIFiles(specFiles))
+```
+
+Return a response with `Response(code, body)` or `ResponseWithHeaders(code,
+headers, body)`. Return `NewProblem(status, detail)` as error for an error
+response, or `ErrNotImplemented` for `501`.
+
+`{{sourceFolder}}/api_*_service.go` contains a stub implementation per API group
+(`New...Service()`) that returns `501` for every operation. Use it as a starting
+point or embed it in your own type to implement operations one by one.
+
+If an operation has multiple OpenAPI tags, OpenAPI Generator emits it in
+multiple API groups. The router registers the first method/path combination and
+skips later duplicates.

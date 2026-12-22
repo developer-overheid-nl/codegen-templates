@@ -1,0 +1,531 @@
+{{>partial_header}}
+package {{packageName}}
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"mime"
+	"net/http"
+	"net/url"
+	"reflect"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+// maxBodyBytes limits the size of a JSON request body.
+const maxBodyBytes = 10 << 20
+
+// Messages used by the generated model constraint checks.
+const (
+	errMsgMinValueConstraint = "provided parameter is not respecting minimum value constraint"
+	errMsgMaxValueConstraint = "provided parameter is not respecting maximum value constraint"
+)
+
+// IsZeroValue reports whether val is the zero value of its type.
+func IsZeroValue(val any) bool {
+	return val == nil || reflect.DeepEqual(val, reflect.Zero(reflect.TypeOf(val)).Interface())
+}
+
+// AssertRecurseInterfaceRequired checks every struct in a (nested) slice with callback.
+func AssertRecurseInterfaceRequired[T any](obj any, callback func(T) error) error {
+	return AssertRecurseValueRequired(reflect.ValueOf(obj), callback)
+}
+
+// AssertRecurseValueRequired checks every struct in a (nested) slice with callback.
+func AssertRecurseValueRequired[T any](value reflect.Value, callback func(T) error) error {
+	switch value.Kind() {
+	case reflect.Struct:
+		obj, ok := value.Interface().(T)
+		if !ok {
+			return ErrTypeAssertionError
+		}
+		return callback(obj)
+	case reflect.Slice:
+		for i := 0; i < value.Len(); i++ {
+			if err := AssertRecurseValueRequired(value.Index(i), callback); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// paramParser parses the parameters and body of one request and collects
+// every problem, so the client gets all validation errors at once.
+type paramParser struct {
+	r      *http.Request
+	query  url.Values
+	status int
+	errors []ProblemError
+}
+
+func newParamParser(r *http.Request) *paramParser {
+	p := &paramParser{r: r, status: http.StatusBadRequest}
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		p.fail("query", "", "invalid", "the query string is malformed")
+	}
+	p.query = query
+	return p
+}
+
+func (p *paramParser) fail(in, location, code, detail string) {
+	p.errors = append(p.errors, ProblemError{In: in, Location: location, Code: code, Detail: detail})
+}
+
+func (p *paramParser) failed() bool {
+	return len(p.errors) > 0
+}
+
+func (p *paramParser) writeProblem(w http.ResponseWriter) {
+	detail := "The request is invalid."
+	switch p.status {
+	case http.StatusUnsupportedMediaType:
+		detail = "The request body must be JSON."
+	case http.StatusRequestEntityTooLarge:
+		detail = "The request body is too large."
+	}
+	writeProblem(w, NewProblem(p.status, detail, p.errors...))
+}
+
+// values returns the raw values of a parameter; nil when it is absent.
+func (p *paramParser) values(in, name string) []string {
+	switch in {
+	case "path":
+		if v := p.r.PathValue(pathWildcardName(name)); v != "" {
+			return []string{v}
+		}
+	case "query":
+		return p.query[name]
+	case "header":
+		return p.r.Header.Values(name)
+	case "cookie":
+		if c, err := p.r.Cookie(name); err == nil {
+			return []string{c.Value}
+		}
+	case "form":
+		if err := p.r.ParseMultipartForm(32 << 20); err != nil && !errors.Is(err, http.ErrNotMultipart) {
+			return nil
+		}
+		return p.r.PostForm[name]
+	}
+	return nil
+}
+
+// requiredParam parses a required parameter.
+func requiredParam[T any](p *paramParser, in, name string, rules ...paramRule) T {
+	values := p.values(in, name)
+	if len(values) == 0 {
+		p.fail(in, name, "required", "parameter is required")
+		var zero T
+		return zero
+	}
+	value, _ := convertParam[T](p, in, name, values[0], rules)
+	return value
+}
+
+// optionalParam parses an optional parameter; nil when it is absent.
+func optionalParam[T any](p *paramParser, in, name string, rules ...paramRule) *T {
+	values := p.values(in, name)
+	if len(values) == 0 {
+		return nil
+	}
+	value, ok := convertParam[T](p, in, name, values[0], rules)
+	if !ok {
+		return nil
+	}
+	return &value
+}
+
+// defaultParam parses an optional parameter with a default value.
+func defaultParam[T any](p *paramParser, in, name, defaultValue string, rules ...paramRule) T {
+	values := p.values(in, name)
+	if len(values) == 0 {
+		value, err := parseValue[T](defaultValue)
+		if err != nil {
+			slog.Warn("invalid default value in OpenAPI specification", "in", in, "parameter", name, "error", err)
+		}
+		return value
+	}
+	value, _ := convertParam[T](p, in, name, values[0], rules)
+	return value
+}
+
+// arrayParam parses an array parameter. Both repeated parameters (?a=1&a=2)
+// and comma-separated values (?a=1,2) are accepted. Rules apply per item.
+func arrayParam[T any](p *paramParser, in, name string, required bool, rules ...paramRule) []T {
+	var items []string
+	for _, value := range p.values(in, name) {
+		for _, item := range strings.Split(value, ",") {
+			if item = strings.TrimSpace(item); item != "" {
+				items = append(items, item)
+			}
+		}
+	}
+	if len(items) == 0 {
+		if required {
+			p.fail(in, name, "required", "parameter is required")
+		}
+		return nil
+	}
+	result := make([]T, 0, len(items))
+	for _, item := range items {
+		value, ok := convertParam[T](p, in, name, item, rules)
+		if !ok {
+			return nil
+		}
+		result = append(result, value)
+	}
+	return result
+}
+
+func convertParam[T any](p *paramParser, in, name, raw string, rules []paramRule) (T, bool) {
+	value, err := parseValue[T](raw)
+	if err != nil {
+		p.fail(in, name, "invalid", err.Error())
+		return value, false
+	}
+	for _, rule := range rules {
+		if detail := rule(raw, value); detail != "" {
+			p.fail(in, name, "invalid", detail)
+			return value, false
+		}
+	}
+	return value, true
+}
+
+// parseValue converts a raw parameter value to T. Enum types are checked
+// against their allowed values.
+func parseValue[T any](raw string) (T, error) {
+	var value T
+	switch target := any(&value).(type) {
+	case *string:
+		*target = raw
+	case *any:
+		*target = raw
+	case *time.Time:
+		t, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			return value, errors.New("must be an RFC 3339 date-time")
+		}
+		*target = t
+	default:
+		rv := reflect.ValueOf(&value).Elem()
+		switch rv.Kind() {
+		case reflect.String:
+			rv.SetString(raw)
+		case reflect.Bool:
+			switch raw {
+			case "true":
+				rv.SetBool(true)
+			case "false":
+				rv.SetBool(false)
+			default:
+				return value, errors.New("must be true or false")
+			}
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			n, err := strconv.ParseInt(raw, 10, rv.Type().Bits())
+			if err != nil {
+				return value, errors.New("must be an integer")
+			}
+			rv.SetInt(n)
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+			n, err := strconv.ParseUint(raw, 10, rv.Type().Bits())
+			if err != nil {
+				return value, errors.New("must be a non-negative integer")
+			}
+			rv.SetUint(n)
+		case reflect.Float32, reflect.Float64:
+			f, err := strconv.ParseFloat(raw, rv.Type().Bits())
+			if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+				return value, errors.New("must be a number")
+			}
+			rv.SetFloat(f)
+		default:
+			return value, fmt.Errorf("parameters of type %s are not supported", rv.Type())
+		}
+	}
+	if enum, ok := any(value).(interface{ IsValid() bool }); ok && !enum.IsValid() {
+		return value, errors.New("is not one of the allowed values")
+	}
+	return value, nil
+}
+
+// paramRule checks a parsed parameter and returns a problem detail when the
+// value violates a constraint from the OpenAPI specification.
+type paramRule func(raw string, value any) string
+
+func ruleMinimum(minimum float64, exclusive bool) paramRule {
+	return func(_ string, value any) string {
+		f, ok := toFloat(value)
+		if !ok || (!exclusive && f >= minimum) || (exclusive && f > minimum) {
+			return ""
+		}
+		if exclusive {
+			return "must be greater than " + strconv.FormatFloat(minimum, 'f', -1, 64)
+		}
+		return "must be at least " + strconv.FormatFloat(minimum, 'f', -1, 64)
+	}
+}
+
+func ruleMaximum(maximum float64, exclusive bool) paramRule {
+	return func(_ string, value any) string {
+		f, ok := toFloat(value)
+		if !ok || (!exclusive && f <= maximum) || (exclusive && f < maximum) {
+			return ""
+		}
+		if exclusive {
+			return "must be less than " + strconv.FormatFloat(maximum, 'f', -1, 64)
+		}
+		return "must be at most " + strconv.FormatFloat(maximum, 'f', -1, 64)
+	}
+}
+
+func ruleMinLength(minLength int) paramRule {
+	return func(raw string, _ any) string {
+		if utf8.RuneCountInString(raw) < minLength {
+			return fmt.Sprintf("must be at least %d characters", minLength)
+		}
+		return ""
+	}
+}
+
+func ruleMaxLength(maxLength int) paramRule {
+	return func(raw string, _ any) string {
+		if utf8.RuneCountInString(raw) > maxLength {
+			return fmt.Sprintf("must be at most %d characters", maxLength)
+		}
+		return ""
+	}
+}
+
+// rulePattern checks a regular expression. Patterns that Go's RE2 engine
+// cannot compile (for example with lookarounds) are skipped with a warning.
+func rulePattern(pattern string) paramRule {
+	if len(pattern) > 1 && strings.HasPrefix(pattern, "/") && strings.HasSuffix(pattern, "/") {
+		pattern = pattern[1 : len(pattern)-1]
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		slog.Warn("pattern from OpenAPI specification is not supported", "pattern", pattern, "error", err)
+		return func(string, any) string { return "" }
+	}
+	return func(raw string, _ any) string {
+		if !re.MatchString(raw) {
+			return "must match pattern " + pattern
+		}
+		return ""
+	}
+}
+
+func ruleEnum(allowed ...string) paramRule {
+	return func(raw string, _ any) string {
+		for _, value := range allowed {
+			if raw == value {
+				return ""
+			}
+		}
+		return "must be one of: " + strings.Join(allowed, ", ")
+	}
+}
+
+func toFloat(value any) (float64, bool) {
+	rv := reflect.ValueOf(value)
+	switch rv.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return float64(rv.Int()), true
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return float64(rv.Uint()), true
+	case reflect.Float32, reflect.Float64:
+		return rv.Float(), true
+	}
+	return 0, false
+}
+
+// requiredBody decodes a required JSON request body.
+func requiredBody[T any](p *paramParser, checks ...func(T) error) T {
+	value := decodeBody(p, true, checks)
+	if value == nil {
+		var zero T
+		return zero
+	}
+	return *value
+}
+
+// optionalBody decodes an optional JSON request body; nil when it is empty.
+func optionalBody[T any](p *paramParser, checks ...func(T) error) *T {
+	return decodeBody(p, false, checks)
+}
+
+// eachItem applies a check to every item of an array body.
+func eachItem[T any](check func(T) error) func([]T) error {
+	return func(items []T) error {
+		for _, item := range items {
+			if err := check(item); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+}
+
+func decodeBody[T any](p *paramParser, required bool, checks []func(T) error) *T {
+	data, err := io.ReadAll(io.LimitReader(p.r.Body, maxBodyBytes+1))
+	if err != nil {
+		p.fail("body", "", "invalid", "the request body could not be read")
+		return nil
+	}
+	if len(data) > maxBodyBytes {
+		p.status = http.StatusRequestEntityTooLarge
+		p.fail("body", "", "too_large", fmt.Sprintf("the request body must not exceed %d bytes", maxBodyBytes))
+		return nil
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		if required {
+			p.fail("body", "", "required", "a request body is required")
+		}
+		return nil
+	}
+	if contentType := p.r.Header.Get("Content-Type"); contentType != "" && !isJSONMediaType(contentType) {
+		p.status = http.StatusUnsupportedMediaType
+		p.fail("body", "", "unsupported_media_type", "Content-Type must be application/json")
+		return nil
+	}
+
+	var value T
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	if err := decoder.Decode(&value); err != nil {
+		p.bodyError(err)
+		return nil
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		p.fail("body", "", "invalid_json", "the request body must contain a single JSON value")
+		return nil
+	}
+	for _, check := range checks {
+		if err := check(value); err != nil {
+			p.bodyError(err)
+			return nil
+		}
+	}
+	return &value
+}
+
+func (p *paramParser) bodyError(err error) {
+	var (
+		syntaxErr   *json.SyntaxError
+		typeErr     *json.UnmarshalTypeError
+		requiredErr *RequiredError
+		parsingErr  *ParsingError
+	)
+	switch {
+	case errors.As(err, &syntaxErr):
+		p.fail("body", "", "invalid_json", fmt.Sprintf("the request body is not valid JSON (at byte %d)", syntaxErr.Offset))
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		p.fail("body", "", "invalid_json", "the request body is not valid JSON")
+	case errors.As(err, &typeErr):
+		p.fail("body", jsonPointer(typeErr.Field), "invalid_type", "must be of type "+jsonTypeName(typeErr.Type))
+	case errors.As(err, &requiredErr):
+		p.fail("body", jsonPointer(requiredErr.Field), "required", "property is required")
+	case errors.As(err, &parsingErr):
+		p.fail("body", jsonPointer(parsingErr.Param), "invalid", parsingErr.Err.Error())
+	case strings.HasPrefix(err.Error(), "json: unknown field "):
+		field, _ := strconv.Unquote(strings.TrimPrefix(err.Error(), "json: unknown field "))
+		p.fail("body", jsonPointer(field), "unknown_field", "property is not allowed")
+	default:
+		p.fail("body", "", "invalid", err.Error())
+	}
+}
+
+// fieldError adds the name of a JSON property to an error from decoding
+// that property, so problem responses point at the right location.
+func fieldError(field string, err error) error {
+	var (
+		typeErr     *json.UnmarshalTypeError
+		requiredErr *RequiredError
+		parsingErr  *ParsingError
+	)
+	switch {
+	case errors.As(err, &typeErr):
+		wrapped := *typeErr
+		wrapped.Field = joinField(field, typeErr.Field)
+		return &wrapped
+	case errors.As(err, &requiredErr):
+		return &RequiredError{Field: joinField(field, requiredErr.Field)}
+	case errors.As(err, &parsingErr):
+		return &ParsingError{Param: joinField(field, parsingErr.Param), Err: parsingErr.Err}
+	case strings.HasPrefix(err.Error(), "json: unknown field "):
+		if name, unquoteErr := strconv.Unquote(strings.TrimPrefix(err.Error(), "json: unknown field ")); unquoteErr == nil {
+			return fmt.Errorf("json: unknown field %q", joinField(field, name))
+		}
+	}
+	return err
+}
+
+func joinField(parent, field string) string {
+	if field == "" {
+		return parent
+	}
+	return parent + "." + field
+}
+
+func jsonPointer(field string) string {
+	if field == "" {
+		return "#"
+	}
+	return "#/" + strings.ReplaceAll(field, ".", "/")
+}
+
+func jsonTypeName(t reflect.Type) string {
+	switch t.Kind() {
+	case reflect.String:
+		return "string"
+	case reflect.Bool:
+		return "boolean"
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return "integer"
+	case reflect.Float32, reflect.Float64:
+		return "number"
+	case reflect.Slice, reflect.Array:
+		return "array"
+	default:
+		return "object"
+	}
+}
+
+func isJSONMediaType(contentType string) bool {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return false
+	}
+	return mediaType == "application/json" || strings.HasSuffix(mediaType, "+json")
+}
+
+// pathWildcardName turns an OpenAPI path parameter name into a valid
+// http.ServeMux wildcard name.
+func pathWildcardName(name string) string {
+	var b strings.Builder
+	for i, r := range name {
+		switch {
+		case r == '_' || ('a' <= r && r <= 'z') || ('A' <= r && r <= 'Z'):
+			b.WriteRune(r)
+		case '0' <= r && r <= '9':
+			if i == 0 {
+				b.WriteByte('_')
+			}
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
+}

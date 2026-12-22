@@ -12,7 +12,7 @@ contract, daarna servercode genereren en de echte implementaties koppelen.
 | --- | --- | --- | --- |
 | `nodejs-express-server` | `nodejs-express-server` | Node.js + Express | Je snel een eenvoudige JavaScript serverstub of mockserver wilt. |
 | `nestjs-fastify` | `typescript-nestjs-server` | NestJS + Fastify | Je een TypeScript/NestJS basisapp met runtime-validatie, mock mode en problem-details wilt. |
-| `go-gin-template` | `go-gin-server` | Go + Gin | Je een compacte Go serverstub wilt die aansluit op de bestaande DON Go-apps. |
+| `go-net-http-template` | `go-server` | Go + `net/http` | Je een compacte Go serverstub zonder externe dependencies wilt die aansluit op de DON Go-apps. |
 | `java-spring-boot` | `spring` | Java + Spring Boot | Je een Spring Boot basisapp met delegate interfaces, Bean Validation en problem-details wilt. |
 | `rust-axum-template` | `rust-axum` | Rust + Axum | Je een Rust crate met Axum-router, API traits en request-validatie wilt. |
 | `python-fastapi-template` | `python-fastapi` | Python + FastAPI | Je een Python/FastAPI basisapp met Pydantic-validatie en problem-details wilt. |
@@ -26,7 +26,7 @@ API-applicatie.
 - Node.js 22 of hoger voor de Node/NestJS templates en de `npx` tooling.
 - Java 11 of hoger voor `@openapitools/openapi-generator-cli`.
 - Java 17 of hoger voor de Java Spring Boot-template.
-- Go 1.25 of hoger voor de Go-template.
+- Go 1.27.5 of hoger voor de Go-template.
 - Rust stable en Cargo voor de Rust Axum-template.
 - Python 3.10 of hoger voor de Python FastAPI-template.
 - Een gebundelde OAS zonder externe refs voor de beste generator-output.
@@ -144,28 +144,40 @@ De integratietest genereert, compileert en start een minimale API:
 node --test test/nestjs-fastify-template.test.mjs
 ```
 
-## Go Gin
+## Go net/http
+
+De Go-template gebruikt alleen de standaardbibliotheek: de gegenereerde
+`go.mod` heeft geen `require`. Routing gaat via `http.ServeMux` met method- en
+patternrouting, logging via `log/slog`.
 
 Genereer:
 
 ```sh
 npx @openapitools/openapi-generator-cli generate \
   -i openapi.bundled.json \
-  -g go-gin-server \
+  -g go-server \
   -o ./generated-api-go \
-  -t ./go-gin-template \
-  -c ./go-gin-template/generator-config.yaml \
-  --additional-properties=packageName=api_client,apiPath=pkg/api_client,serverPort=1337 \
+  -t ./go-net-http-template \
+  -c ./go-net-http-template/generator-config.yaml \
+  --additional-properties=packageName=api_client,sourceFolder=pkg/api_client,serverPort=1337 \
   --git-host github.com \
   --git-user-id developer-overheid-nl \
   --git-repo-id generated-api-go
+```
+
+OpenAPI Generator schrijft alleen `api/openapi.yaml`. Kopieer de gebundelde OAS
+daarom naar `api/openapi.json`, zodat de app het broncontract op
+`/openapi.json` publiceert, en formatteer de gegenereerde modellen:
+
+```sh
+cp openapi.bundled.json ./generated-api-go/api/openapi.json
+gofmt -w ./generated-api-go
 ```
 
 Start:
 
 ```sh
 cd generated-api-go
-go mod tidy
 go run .
 ```
 
@@ -176,16 +188,32 @@ overschrijven:
 PORT=8080 go run .
 ```
 
-De Go-template genereert interfaces per API-groep en stub controllers. Geef een
-eigen implementatie mee aan `NewRouter`:
+De Go-template genereert per API-groep (OpenAPI-tag) een interface met één
+methode per operatie. Path-, query-, header- en cookieparameters en de
+JSON-body worden vooraf geparst en gevalideerd; de methode krijgt getypeerde
+waarden. Geef een eigen implementatie mee aan `NewRouter`:
 
 ```go
-router := api_client.NewRouter(api_client.ApiHandleFunctions{
-	// ToolsAPI: toolsController,
-})
+handler := api_client.NewRouter(api_client.ApiHandleFunctions{
+	ToolsAPI: toolsService,
+}, api_client.WithOpenAPIFiles(specFiles))
 ```
 
-Ontbrekende implementaties geven standaard `501 application/problem+json`.
+Per API-groep is er een stub (`api_client.NewToolsAPIService()`) die je kunt
+embedden om operaties één voor één te implementeren. Een methode geeft
+`Response(code, body)` terug, of als fout `NewProblem(status, detail)` of
+`ErrNotImplemented`.
+
+De gegenereerde app:
+
+- zet `API-Version` en CORS-headers op elke response en beantwoordt `OPTIONS`
+  met `204`;
+- geeft fouten als `application/problem+json` (RFC 9457): `400` met alle
+  ongeldige parameters en bodyvelden in `errors`, `404`, `405` (met `Allow`),
+  `413`, `415`, `501` voor ontbrekende implementaties en `500` voor overige
+  fouten;
+- publiceert `/openapi.json` en `/openapi.yaml`, ook onder het basispad van de
+  eerste server-URL; de bestanden zitten via `go:embed` in de binary.
 
 ## Java Spring Boot
 
@@ -346,6 +374,7 @@ Status: deze Python-template is nog niet getest.
 ## Outputafspraken
 
 De gegenereerde apps publiceren de gebundelde OAS vanuit `api/openapi.yaml`.
+De Go-template publiceert daarnaast `api/openapi.json` op `/openapi.json`.
 De Java-template publiceert het broncontract vanuit
 `src/main/resources/static/openapi.yaml`. De Rust-template publiceert het
 broncontract vanuit `openapi.yaml`. De Python-template publiceert het
@@ -372,7 +401,7 @@ Voorbeelden:
 npm run typecheck
 
 # Go
-go test ./...
+go vet ./... && go build ./...
 
 # Java
 mvn test

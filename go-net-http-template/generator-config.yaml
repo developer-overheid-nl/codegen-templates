@@ -1,0 +1,6 @@
+# Defaults for the go-server generator. Values passed with
+# --additional-properties on the command line take precedence.
+packageName: api_client
+sourceFolder: pkg/api_client
+serverPort: 1337
+hideGenerationTimestamp: true
