@@ -3,6 +3,7 @@ package {{packageName}}
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,12 +11,17 @@ import (
 	"log/slog"
 	"math"
 	"mime"
+	"mime/multipart"
 	"net/http"
+	"net/mail"
 	"net/url"
+	"os"
 	"reflect"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -23,11 +29,13 @@ import (
 // maxBodyBytes limits the size of a JSON request body.
 const maxBodyBytes = 10 << 20
 
-// Messages used by the generated model constraint checks.
-const (
-	errMsgMinValueConstraint = "provided parameter is not respecting minimum value constraint"
-	errMsgMaxValueConstraint = "provided parameter is not respecting maximum value constraint"
-)
+// maxFormBytes limits the size of a multipart/form-data or
+// application/x-www-form-urlencoded request body, including uploaded files.
+const maxFormBytes = 32 << 20
+
+// formMemoryBytes is the part of a multipart body that is kept in memory;
+// larger uploads are buffered in temporary files.
+const formMemoryBytes = 8 << 20
 
 // IsZeroValue reports whether val is the zero value of its type.
 func IsZeroValue(val any) bool {
@@ -61,14 +69,19 @@ func AssertRecurseValueRequired[T any](value reflect.Value, callback func(T) err
 // paramParser parses the parameters and body of one request and collects
 // every problem, so the client gets all validation errors at once.
 type paramParser struct {
+	w      http.ResponseWriter
 	r      *http.Request
 	query  url.Values
 	status int
 	errors []ProblemError
+
+	formParsed bool
+	formOK     bool
+	files      []*os.File
 }
 
-func newParamParser(r *http.Request) *paramParser {
-	p := &paramParser{r: r, status: http.StatusBadRequest}
+func newParamParser(w http.ResponseWriter, r *http.Request) *paramParser {
+	p := &paramParser{w: w, r: r, status: http.StatusBadRequest}
 	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		p.fail("query", "", "invalid", "the query string is malformed")
@@ -96,6 +109,43 @@ func (p *paramParser) writeProblem(w http.ResponseWriter) {
 	writeProblem(w, NewProblem(p.status, detail, p.errors...))
 }
 
+// cleanup closes and removes the temporary files of uploaded form files.
+// It runs after the operation has returned.
+func (p *paramParser) cleanup() {
+	for _, f := range p.files {
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+	}
+	if p.r.MultipartForm != nil {
+		_ = p.r.MultipartForm.RemoveAll()
+	}
+}
+
+// parseForm parses a multipart/form-data or application/x-www-form-urlencoded
+// body once, limited to maxFormBytes. It reports whether the form is usable.
+func (p *paramParser) parseForm() bool {
+	if p.formParsed {
+		return p.formOK
+	}
+	p.formParsed = true
+	p.r.Body = http.MaxBytesReader(p.w, p.r.Body, maxFormBytes)
+	err := p.r.ParseMultipartForm(formMemoryBytes)
+	if errors.Is(err, http.ErrNotMultipart) {
+		err = nil // application/x-www-form-urlencoded, parsed by ParseForm
+	}
+	var tooLarge *http.MaxBytesError
+	switch {
+	case err == nil:
+		p.formOK = true
+	case errors.As(err, &tooLarge):
+		p.status = http.StatusRequestEntityTooLarge
+		p.fail("form", "", "too_large", fmt.Sprintf("the request body must not exceed %d bytes", maxFormBytes))
+	default:
+		p.fail("form", "", "invalid", "the form data could not be parsed")
+	}
+	return p.formOK
+}
+
 // values returns the raw values of a parameter; nil when it is absent.
 func (p *paramParser) values(in, name string) []string {
 	switch in {
@@ -112,12 +162,58 @@ func (p *paramParser) values(in, name string) []string {
 			return []string{c.Value}
 		}
 	case "form":
-		if err := p.r.ParseMultipartForm(32 << 20); err != nil && !errors.Is(err, http.ErrNotMultipart) {
-			return nil
+		if p.parseForm() {
+			return p.r.PostForm[name]
 		}
-		return p.r.PostForm[name]
 	}
 	return nil
+}
+
+// formFile returns an uploaded file of a multipart/form-data body, copied to
+// a temporary file that is removed after the operation; nil when it is absent.
+func formFile(p *paramParser, name string, required bool) *os.File {
+	if !p.parseForm() {
+		return nil
+	}
+	var headers []*multipart.FileHeader
+	if p.r.MultipartForm != nil {
+		headers = p.r.MultipartForm.File[name]
+	}
+	if len(headers) == 0 {
+		if required {
+			p.fail("form", name, "required", "file is required")
+		}
+		return nil
+	}
+	f, err := copyToTempFile(headers[0])
+	if err != nil {
+		slog.Error("storing uploaded file failed", "parameter", name, "error", err)
+		p.fail("form", name, "invalid", "the file could not be read")
+		return nil
+	}
+	p.files = append(p.files, f)
+	return f
+}
+
+func copyToTempFile(header *multipart.FileHeader) (*os.File, error) {
+	src, err := header.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer src.Close()
+	dst, err := os.CreateTemp("", "upload-*")
+	if err != nil {
+		return nil, err
+	}
+	if _, err = io.Copy(dst, src); err == nil {
+		_, err = dst.Seek(0, io.SeekStart)
+	}
+	if err != nil {
+		_ = dst.Close()
+		_ = os.Remove(dst.Name())
+		return nil, err
+	}
+	return dst, nil
 }
 
 // requiredParam parses a required parameter.
@@ -307,20 +403,85 @@ func ruleMaxLength(maxLength int) paramRule {
 	}
 }
 
+// patterns caches compiled patterns; nil marks an unsupported pattern.
+var patterns sync.Map
+
 // rulePattern checks a regular expression. Patterns that Go's RE2 engine
 // cannot compile (for example with lookarounds) are skipped with a warning.
 func rulePattern(pattern string) paramRule {
 	if len(pattern) > 1 && strings.HasPrefix(pattern, "/") && strings.HasSuffix(pattern, "/") {
 		pattern = pattern[1 : len(pattern)-1]
 	}
-	re, err := regexp.Compile(pattern)
-	if err != nil {
-		slog.Warn("pattern from OpenAPI specification is not supported", "pattern", pattern, "error", err)
+	cached, ok := patterns.Load(pattern)
+	if !ok {
+		re, err := regexp.Compile(pattern)
+		if err != nil {
+			slog.Warn("pattern from OpenAPI specification is not supported", "pattern", pattern, "error", err)
+			re = nil
+		}
+		cached, _ = patterns.LoadOrStore(pattern, re)
+	}
+	re := cached.(*regexp.Regexp)
+	if re == nil {
 		return func(string, any) string { return "" }
 	}
 	return func(raw string, _ any) string {
 		if !re.MatchString(raw) {
 			return "must match pattern " + pattern
+		}
+		return ""
+	}
+}
+
+func ruleMultipleOf(multipleOf float64) paramRule {
+	return func(_ string, value any) string {
+		f, ok := toFloat(value)
+		if !ok || multipleOf <= 0 {
+			return ""
+		}
+		q := f / multipleOf
+		if math.Abs(q-math.Round(q)) <= 1e-9*math.Max(1, math.Abs(q)) {
+			return ""
+		}
+		return "must be a multiple of " + strconv.FormatFloat(multipleOf, 'f', -1, 64)
+	}
+}
+
+var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+// ruleFormat checks a string format from the OpenAPI specification:
+// date, date-time, email, uuid, uri and byte (base64). Values that are not
+// strings, such as a date-time already parsed as time.Time, are skipped.
+func ruleFormat(format string) paramRule {
+	return func(raw string, value any) string {
+		if reflect.ValueOf(value).Kind() != reflect.String {
+			return ""
+		}
+		switch format {
+		case "date":
+			if _, err := time.Parse(time.DateOnly, raw); err != nil {
+				return "must be an RFC 3339 full-date (YYYY-MM-DD)"
+			}
+		case "date-time":
+			if _, err := time.Parse(time.RFC3339, raw); err != nil {
+				return "must be an RFC 3339 date-time"
+			}
+		case "email":
+			if addr, err := mail.ParseAddress(raw); err != nil || addr.Address != raw {
+				return "must be an email address"
+			}
+		case "uuid":
+			if !uuidPattern.MatchString(raw) {
+				return "must be a UUID"
+			}
+		case "uri":
+			if u, err := url.Parse(raw); err != nil || !u.IsAbs() {
+				return "must be an absolute URI"
+			}
+		case "byte":
+			if _, err := base64.StdEncoding.DecodeString(raw); err != nil {
+				return "must be base64-encoded"
+			}
 		}
 		return ""
 	}
@@ -350,6 +511,159 @@ func toFloat(value any) (float64, bool) {
 	return 0, false
 }
 
+// validator collects the constraint violations of the properties of one
+// object. With a present function (decoding JSON) only properties that are
+// in the JSON are checked; without one (a value built in code) required
+// properties and optional properties with a non-zero value are checked.
+type validator struct {
+	present func(name string) bool
+	errs    []error
+}
+
+func newValidator(present func(name string) bool) *validator {
+	return &validator{present: present}
+}
+
+// isSet reports whether a property must be checked.
+func (v *validator) isSet(name string, required bool, value any) bool {
+	if v.present != nil {
+		return v.present(name)
+	}
+	return required || !IsZeroValue(value)
+}
+
+// value checks a property against rules. A nil pointer (JSON null) is skipped.
+func (v *validator) value(name string, value any, rules ...paramRule) {
+	if detail := checkRules(value, rules); detail != "" {
+		v.errs = append(v.errs, &ParsingError{Param: name, Err: errors.New(detail)})
+	}
+}
+
+// array checks the number of items, uniqueness and the rules of every item
+// of an array property. minItems and maxItems are -1 when not set.
+func (v *validator) array(name string, value any, minItems, maxItems int, unique bool, rules ...paramRule) {
+	rv := reflect.ValueOf(value)
+	for rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return
+		}
+		rv = rv.Elem()
+	}
+	if rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array {
+		return
+	}
+	n := rv.Len()
+	switch {
+	case minItems >= 0 && n < minItems:
+		v.errs = append(v.errs, &ParsingError{Param: name, Err: fmt.Errorf("must contain at least %d items", minItems)})
+	case maxItems >= 0 && n > maxItems:
+		v.errs = append(v.errs, &ParsingError{Param: name, Err: fmt.Errorf("must contain at most %d items", maxItems)})
+	}
+	if unique {
+		seen := make(map[string]struct{}, n)
+		for i := 0; i < n; i++ {
+			key, err := json.Marshal(rv.Index(i).Interface())
+			if err != nil {
+				continue
+			}
+			if _, dup := seen[string(key)]; dup {
+				v.errs = append(v.errs, &ParsingError{Param: name, Err: errors.New("must not contain duplicate items")})
+				break
+			}
+			seen[string(key)] = struct{}{}
+		}
+	}
+	for i := 0; i < n; i++ {
+		if detail := checkRules(rv.Index(i).Interface(), rules); detail != "" {
+			item := strconv.Itoa(i)
+			if name != "" {
+				item = name + "." + item
+			}
+			v.errs = append(v.errs, &ParsingError{Param: item, Err: errors.New(detail)})
+		}
+	}
+}
+
+// err returns all collected violations as one (joined) error, or nil.
+func (v *validator) err() error {
+	return errors.Join(v.errs...)
+}
+
+// checkRules applies parameter rules to a decoded value and returns the
+// first problem detail.
+func checkRules(value any, rules []paramRule) string {
+	rv := reflect.ValueOf(value)
+	for rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return ""
+		}
+		rv = rv.Elem()
+	}
+	if !rv.IsValid() {
+		return ""
+	}
+	var raw string
+	switch rv.Kind() {
+	case reflect.String:
+		raw = rv.String()
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		raw = strconv.FormatInt(rv.Int(), 10)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		raw = strconv.FormatUint(rv.Uint(), 10)
+	case reflect.Float32, reflect.Float64:
+		raw = strconv.FormatFloat(rv.Float(), 'f', -1, rv.Type().Bits())
+	default:
+		raw = fmt.Sprint(rv.Interface())
+	}
+	value = rv.Interface()
+	if enum, ok := value.(interface{ IsValid() bool }); ok && !enum.IsValid() {
+		return "is not one of the allowed values"
+	}
+	for _, rule := range rules {
+		if detail := rule(raw, value); detail != "" {
+			return detail
+		}
+	}
+	return ""
+}
+
+// enumError is returned when a JSON value is not one of the allowed values
+// of an enum type.
+func enumError[T any](allowed []T) error {
+	values := make([]string, len(allowed))
+	for i, value := range allowed {
+		values[i] = fmt.Sprint(value)
+	}
+	return &ParsingError{Err: errors.New("must be one of: " + strings.Join(values, ", "))}
+}
+
+// unknownFieldError is returned for a JSON property that the schema does
+// not define.
+func unknownFieldError(name string) error {
+	return fmt.Errorf("json: unknown field %q", name)
+}
+
+// sortedKeys returns the keys of a decoded JSON object in sorted order, so
+// problems are reported in a stable order.
+func sortedKeys(m map[string]json.RawMessage) []string {
+	keys := make([]string, 0, len(m))
+	for key := range m {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// bodyValue checks a primitive (non-object, non-array) body against rules.
+// The name is empty: problems point at the whole body.
+func bodyValue[T any](name string, rules ...paramRule) func(T) error {
+	return func(value T) error {
+		v := newValidator(nil)
+		v.value(name, value, rules...)
+		return v.err()
+	}
+}
+
 // requiredBody decodes a required JSON request body.
 func requiredBody[T any](p *paramParser, checks ...func(T) error) T {
 	value := decodeBody(p, true, checks)
@@ -365,15 +679,13 @@ func optionalBody[T any](p *paramParser, checks ...func(T) error) *T {
 	return decodeBody(p, false, checks)
 }
 
-// eachItem applies a check to every item of an array body.
-func eachItem[T any](check func(T) error) func([]T) error {
+// bodyItems checks the number of items and uniqueness of an array body.
+// minItems and maxItems are -1 when not set.
+func bodyItems[T any](minItems, maxItems int, unique bool, rules ...paramRule) func([]T) error {
 	return func(items []T) error {
-		for _, item := range items {
-			if err := check(item); err != nil {
-				return err
-			}
-		}
-		return nil
+		v := newValidator(nil)
+		v.array("", items, minItems, maxItems, unique, rules...)
+		return v.err()
 	}
 }
 
@@ -410,16 +722,26 @@ func decodeBody[T any](p *paramParser, required bool, checks []func(T) error) *T
 		p.fail("body", "", "invalid_json", "the request body must contain a single JSON value")
 		return nil
 	}
+	valid := true
 	for _, check := range checks {
 		if err := check(value); err != nil {
 			p.bodyError(err)
-			return nil
+			valid = false
 		}
+	}
+	if !valid {
+		return nil
 	}
 	return &value
 }
 
 func (p *paramParser) bodyError(err error) {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, e := range joined.Unwrap() {
+			p.bodyError(e)
+		}
+		return
+	}
 	var (
 		syntaxErr   *json.SyntaxError
 		typeErr     *json.UnmarshalTypeError
@@ -448,12 +770,23 @@ func (p *paramParser) bodyError(err error) {
 // fieldError adds the name of a JSON property to an error from decoding
 // that property, so problem responses point at the right location.
 func fieldError(field string, err error) error {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := joined.Unwrap()
+		wrapped := make([]error, len(errs))
+		for i, e := range errs {
+			wrapped[i] = fieldError(field, e)
+		}
+		return errors.Join(wrapped...)
+	}
 	var (
 		typeErr     *json.UnmarshalTypeError
 		requiredErr *RequiredError
 		parsingErr  *ParsingError
+		timeErr     *time.ParseError
 	)
 	switch {
+	case errors.As(err, &timeErr), strings.HasPrefix(err.Error(), "Time.UnmarshalJSON:"):
+		return &ParsingError{Param: field, Err: errors.New("must be an RFC 3339 date-time")}
 	case errors.As(err, &typeErr):
 		wrapped := *typeErr
 		wrapped.Field = joinField(field, typeErr.Field)

@@ -46,10 +46,13 @@ so `/openapi.json` serves the source contract.
 Every response has an `API-Version` header and CORS headers. `OPTIONS`
 requests get `204`. Errors are `application/problem+json` (RFC 9457):
 
-- `400` for invalid path, query, header or cookie parameters and invalid JSON
-  bodies, with all problems listed in `errors`;
+- `400` for invalid path, query, header, cookie or form parameters and invalid
+  JSON bodies, with all problems listed in `errors`;
 - `404` for unknown paths and `405` (with `Allow`) for unsupported methods;
-- `415` for request bodies that are not JSON and `413` for bodies over 10 MiB;
+- `415` for request bodies that are not JSON;
+- `413` for JSON bodies over 10 MiB (`maxBodyBytes`) and form bodies
+  (multipart or URL-encoded, including uploaded files) over 32 MiB
+  (`maxFormBytes`); both limits are constants in `{{sourceFolder}}/helpers.go`;
 - `501` for operations without an implementation;
 - `500` for other errors returned by an implementation (the error is logged,
   not sent).
@@ -60,8 +63,13 @@ Requests are logged as JSON with `log/slog`.
 
 Each API group (OpenAPI tag) has an interface with one method per operation in
 `{{sourceFolder}}/api_*.go`. Parameters and the request body are parsed and
-validated before the method is called. Optional parameters without a default
-value are pointers. Implement the interface and pass it to `NewRouter` in
+validated before the method is called: `enum`, `minLength`/`maxLength`,
+`pattern`, `minimum`/`maximum`, `multipleOf`, `format` (`date`, `date-time`,
+`email`, `uuid`, `uri`, `byte`) and, for arrays in the body, `minItems`/
+`maxItems`/`uniqueItems` and the item rules. Body properties are checked while
+decoding, including nested objects; optional properties only when they are
+present. Optional parameters without a default value are pointers. An uploaded
+file is passed as an `*os.File` that is removed after the method returns. Implement the interface and pass it to `NewRouter` in
 `main.go`:
 
 ```go

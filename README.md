@@ -25,6 +25,10 @@ API-applicatie.
 
 - Node.js 22 of hoger voor de Node/NestJS templates en de `npx` tooling.
 - Java 11 of hoger voor `@openapitools/openapi-generator-cli`.
+- OpenAPI Generator 7.24.0 (vastgezet in `openapitools.json`). De Go-template
+  vereist minimaal 7.24.0: oudere versies leveren de property-lijsten voor
+  required-, presence- en bodyvalidatie niet aan. De gegenereerde code
+  compileert dan bewust niet (`missing argument in conversion to bool`).
 - Java 17 of hoger voor de Java Spring Boot-template.
 - Go 1.27.5 of hoger voor de Go-template.
 - Rust stable en Cargo voor de Rust Axum-template.
@@ -188,10 +192,21 @@ overschrijven:
 PORT=8080 go run .
 ```
 
+De Go-template vereist OpenAPI Generator 7.24.0 of hoger (getest met 7.24.0
+en 7.28.0). Met een oudere generator faalt `go build` met `missing argument in
+conversion to bool` in de modelbestanden.
+
 De Go-template genereert per API-groep (OpenAPI-tag) een interface met één
-methode per operatie. Path-, query-, header- en cookieparameters en de
+methode per operatie. Path-, query-, header-, cookie- en formparameters en de
 JSON-body worden vooraf geparst en gevalideerd; de methode krijgt getypeerde
-waarden. Geef een eigen implementatie mee aan `NewRouter`:
+waarden. Parameters en bodyvelden gebruiken dezelfde regels: `enum`,
+`minLength`/`maxLength`, `pattern`, `minimum`/`maximum` (ook exclusief),
+`multipleOf`, `format` (`date`, `date-time`, `email`, `uuid`, `uri`, `byte`)
+en voor arrays in de body `minItems`/`maxItems`/`uniqueItems` en de regels per
+item. Bodyvelden worden bij het decoderen gecontroleerd, ook in geneste
+objecten; optionele velden alleen als ze in de JSON staan. Een geüpload
+bestand (`format: binary`) komt binnen als `*os.File`, een tijdelijk bestand
+dat na de operatie wordt verwijderd. Geef een eigen implementatie mee aan `NewRouter`:
 
 ```go
 handler := api_client.NewRouter(api_client.ApiHandleFunctions{
@@ -210,10 +225,22 @@ De gegenereerde app:
   met `204`;
 - geeft fouten als `application/problem+json` (RFC 9457): `400` met alle
   ongeldige parameters en bodyvelden in `errors`, `404`, `405` (met `Allow`),
-  `413`, `415`, `501` voor ontbrekende implementaties en `500` voor overige
-  fouten;
+  `413` voor een JSON-body boven 10 MiB of een form-body (multipart of
+  urlencoded, inclusief bestanden) boven 32 MiB, `415`, `501` voor
+  ontbrekende implementaties en `500` voor overige fouten. De limieten zijn
+  de constanten `maxBodyBytes` en `maxFormBytes` in `helpers.go`;
 - publiceert `/openapi.json` en `/openapi.yaml`, ook onder het basispad van de
   eerste server-URL; de bestanden zitten via `go:embed` in de binary.
+
+De integratietest genereert een app uit
+`test/fixtures/go-net-http/validation.openapi.json`, controleert dat `go.mod`
+geen `require` heeft en draait `go build`, `go vet` en de Go-tests uit
+`test/fixtures/go-net-http/validation_test.go` (ongeldige bodies en
+parameters geven `400`, een te grote upload `413`):
+
+```sh
+node --test test/go-net-http-template.test.mjs
+```
 
 ## Java Spring Boot
 

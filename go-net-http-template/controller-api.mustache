@@ -55,9 +55,14 @@ func handle{{classname}}{{operationId}}(api {{classname}}) http.HandlerFunc {
 		return nil
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		p := newParamParser(r)
+		p := newParamParser(w, r)
+		defer p.cleanup()
 {{#allParams}}
 {{^isBodyParam}}
+{{#isFile}}
+		{{paramName}}Param := formFile(p, "{{baseName}}", {{required}})
+{{/isFile}}
+{{^isFile}}
 {{#isArray}}
 		{{paramName}}Param := arrayParam[{{{items.dataType}}}](p, "{{>param_in}}", "{{baseName}}", {{required}}{{#items}}{{>param_rules}}{{/items}})
 {{/isArray}}
@@ -74,13 +79,14 @@ func handle{{classname}}{{operationId}}(api {{classname}}) http.HandlerFunc {
 {{/defaultValue}}
 {{/required}}
 {{/isArray}}
+{{/isFile}}
 {{/isBodyParam}}
 {{#isBodyParam}}
 {{#required}}
-		{{paramName}}Param := requiredBody[{{{dataType}}}](p{{#isModel}}, Assert{{{dataType}}}Required, Assert{{{dataType}}}Constraints{{/isModel}}{{#isArray}}{{#items.isModel}}, eachItem(Assert{{{items.dataType}}}Required), eachItem(Assert{{{items.dataType}}}Constraints){{/items.isModel}}{{/isArray}})
+		{{paramName}}Param := requiredBody[{{{dataType}}}](p{{>body_checks}})
 {{/required}}
 {{^required}}
-		{{paramName}}Param := optionalBody[{{{dataType}}}](p{{#isModel}}, Assert{{{dataType}}}Required, Assert{{{dataType}}}Constraints{{/isModel}}{{#isArray}}{{#items.isModel}}, eachItem(Assert{{{items.dataType}}}Required), eachItem(Assert{{{items.dataType}}}Constraints){{/items.isModel}}{{/isArray}})
+		{{paramName}}Param := optionalBody[{{{dataType}}}](p{{>body_checks}})
 {{/required}}
 {{/isBodyParam}}
 {{/allParams}}

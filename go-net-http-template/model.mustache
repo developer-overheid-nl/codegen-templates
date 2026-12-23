@@ -1,13 +1,28 @@
 {{>partial_header}}
 package {{packageName}}
 
-{{#models}}{{#imports}}
-{{#-first}}import (
-{{/-first}}	"{{import}}"{{#-last}}
+{{#models}}{{#model}}
+// The generator's per-model imports vary with the schema; this fixed set
+// covers every property type and the generated decoding code.
+import (
+	"encoding/json"
+{{^isEnum}}
+	"errors"
+{{/isEnum}}
+{{#isEnum}}
+	"fmt"
+{{/isEnum}}
+	"os"
+	"time"
 )
-{{/-last}}{{/imports}}
 
-{{#model}}{{#isEnum}}{{#description}}// {{{classname}}} : {{{description}}}{{/description}}
+// Property types may refer to these packages; keep the imports in use.
+var (
+	_ = time.Time{}
+	_ = (*os.File)(nil)
+)
+
+{{#isEnum}}{{#description}}// {{{classname}}} : {{{description}}}{{/description}}
 type {{{classname}}} {{^format}}{{dataType}}{{/format}}{{{format}}}
 
 // List of {{{classname}}}
@@ -51,7 +66,22 @@ func New{{{classname}}}FromValue(v {{{format}}}{{^format}}{{dataType}}{{/format}
 		return ev, nil
 	}
 
-	return "", fmt.Errorf("invalid value '%v' for {{{classname}}}: valid values are %v", v, Allowed{{{classname}}}EnumValues)
+	var zero {{{classname}}}
+	return zero, fmt.Errorf("invalid value '%v' for {{{classname}}}: valid values are %v", v, Allowed{{{classname}}}EnumValues)
+}
+
+// UnmarshalJSON decodes a {{{classname}}} and rejects values that are not
+// allowed by the enum.
+func (v *{{{classname}}}) UnmarshalJSON(data []byte) error {
+	var value {{{format}}}{{^format}}{{dataType}}{{/format}}
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	if !{{{classname}}}(value).IsValid() {
+		return enumError(Allowed{{{classname}}}EnumValues)
+	}
+	*v = {{{classname}}}(value)
+	return nil
 }
 
 {{/isEnum}}{{^isEnum}}{{#description}}
@@ -68,9 +98,29 @@ type {{classname}} struct {
 	{{name}} {{#isNullable}}*{{/isNullable}}{{{dataType}}} `json:"{{baseName}}{{^required}},omitempty,omitzero{{/required}}"{{#vendorExtensions.x-go-custom-tag}} {{{.}}}{{/vendorExtensions.x-go-custom-tag}}`
 {{/vars}}
 }
-{{#vendorExtensions.hasPresenceCheckRequiredVars}}
 {{>model_unmarshal_json_presence}}
-{{/vendorExtensions.hasPresenceCheckRequiredVars}}
+
+// validate{{classname}} checks the property constraints from the OpenAPI
+// specification (enum, length, pattern, format, bounds and array items).
+// Nested models are checked by their own UnmarshalJSON or Assert functions.
+func validate{{classname}}(obj {{classname}}, present func(name string) bool) error {
+	v := newValidator(present)
+{{#vendorExtensions.decodeVars}}
+{{^isModel}}
+{{^isMap}}
+	if v.isSet("{{baseName}}", {{required}}, obj.{{name}}) {
+{{#isArray}}
+		v.array("{{baseName}}", obj.{{name}}, {{#minItems}}{{minItems}}{{/minItems}}{{^minItems}}-1{{/minItems}}, {{#maxItems}}{{maxItems}}{{/maxItems}}{{^maxItems}}-1{{/maxItems}}, {{#uniqueItems}}true{{/uniqueItems}}{{^uniqueItems}}false{{/uniqueItems}}{{#items}}{{>param_rules}}{{/items}})
+{{/isArray}}
+{{^isArray}}
+		v.value("{{baseName}}", obj.{{name}}{{>param_rules}})
+{{/isArray}}
+	}
+{{/isMap}}
+{{/isModel}}
+{{/vendorExtensions.decodeVars}}
+	return v.err()
+}
 {{/isEnum}}
 
 // Assert{{classname}}Required checks complex required fields (models, arrays, maps) and embedded parents.
@@ -161,20 +211,23 @@ func Assert{{classname}}Required(obj {{classname}}) error {
 	return nil
 }
 
-// Assert{{classname}}Constraints checks if the values respects the defined constraints
+// Assert{{classname}}Constraints checks the constraints of a value built in
+// code. JSON request bodies are already checked while decoding, where it is
+// known which optional properties are present; here optional properties with
+// their zero value count as absent.
 func Assert{{classname}}Constraints(obj {{classname}}) error {
+{{^isEnum}}
+	if err := validate{{classname}}(obj, nil); err != nil {
+		return err
+	}
+{{/isEnum}}
+{{#isEnum}}
+	if !obj.IsValid() {
+		return enumError(Allowed{{{classname}}}EnumValues)
+	}
+{{/isEnum}}
 {{#Vars}}
 {{^isReadOnly}}
-{{#minimum}}
-	if {{#isNullable}}obj.{{name}} != nil && *{{/isNullable}}obj.{{name}} < {{minimum}} {
-		return &ParsingError{Param: "{{baseName}}", Err: errors.New(errMsgMinValueConstraint)}
-	}
-{{/minimum}}
-{{#maximum}}
-	if {{#isNullable}}obj.{{name}} != nil && *{{/isNullable}}obj.{{name}} > {{maximum}} {
-		return &ParsingError{Param: "{{baseName}}", Err: errors.New(errMsgMaxValueConstraint)}
-	}
-{{/maximum}}
 {{#isNullable}}
 {{#isModel}}
     if obj.{{name}} != nil {

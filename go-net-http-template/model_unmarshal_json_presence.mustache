@@ -1,5 +1,12 @@
-// UnmarshalJSON validates required property keys then unmarshals into {{classname}}
-func (o *{{classname}}) UnmarshalJSON(data []byte) (err error) {
+// OpenAPI Generator 7.24.0 or later provides the property lists used by
+// UnmarshalJSON. With an older generator the conversion below is empty and
+// this file does not compile, instead of silently decoding nothing.
+const _ = bool({{vendorExtensions.hasPresenceCheckRequiredVars}})
+
+// UnmarshalJSON decodes {{classname}}. It reports missing required
+// properties{{^isAdditionalPropertiesTrue}}, unknown properties{{/isAdditionalPropertiesTrue}}, values of the wrong type and values that
+// violate the constraints of the OpenAPI specification, all at once.
+func (o *{{classname}}) UnmarshalJSON(data []byte) error {
 	// Presence is checked against required fields that exist on this struct,
 	// including fields promoted from embedded allOf parents.
 	requiredProperties := []string{
@@ -22,43 +29,50 @@ func (o *{{classname}}) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	{{/isAdditionalPropertiesTrue}}
-	allProperties := make(map[string]json.RawMessage)
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
+	var allProperties map[string]json.RawMessage
+	if err := json.Unmarshal(data, &allProperties); err != nil {
 		return err
 	}
 
+	var errs []error
 	for _, requiredProperty := range requiredProperties {
 		value, exists := allProperties[requiredProperty]
-		if !exists {
-			return &RequiredError{Field: requiredProperty}
-		}
-		if string(value) == "null" && !requiredNullableProperties[requiredProperty] {
-			return &RequiredError{Field: requiredProperty}
+		if !exists || (string(value) == "null" && !requiredNullableProperties[requiredProperty]) {
+			errs = append(errs, &RequiredError{Field: requiredProperty})
 		}
 	}
 
 	{{^isAdditionalPropertiesTrue}}
-	for key := range allProperties {
+	for _, key := range sortedKeys(allProperties) {
 		if _, exists := allowedJsonKeys[key]; !exists {
-			return fmt.Errorf("json: unknown field %q", key)
+			errs = append(errs, unknownFieldError(key))
 		}
 	}
 
 	{{/isAdditionalPropertiesTrue}}
 	var decoded {{classname}}
+	decodeFailed := map[string]bool{}
 
 {{#vendorExtensions.decodeVars}}
 	if value, exists := allProperties["{{baseName}}"]; exists {
-		if err = json.Unmarshal(value, &decoded.{{name}}); err != nil {
-			return fieldError("{{baseName}}", err)
+		if err := json.Unmarshal(value, &decoded.{{name}}); err != nil {
+			errs = append(errs, fieldError("{{baseName}}", err))
+			decodeFailed["{{baseName}}"] = true
 		}
 	}
 {{/vendorExtensions.decodeVars}}
 
-	*o = decoded
+	present := func(name string) bool {
+		_, exists := allProperties[name]
+		return exists && !decodeFailed[name]
+	}
+	if err := validate{{classname}}(decoded, present); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
 
+	*o = decoded
 	return nil
 }
